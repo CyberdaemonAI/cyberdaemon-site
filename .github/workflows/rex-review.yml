@@ -15,8 +15,9 @@ jobs:
     if: >
       startsWith(github.head_ref, 'content/') ||
       startsWith(github.head_ref, 'jen/')
-    runs-on: ubuntu-latest
-    continue-on-error: true
+    # kronos (daemon-infra1) is already ON the tailnet, so Rex is reachable with no
+    # join step. Also what 40 Prometheus standards require: self-hosted for ALL CI.
+    runs-on: [self-hosted, infra1]
     permissions:
       contents: read
       pull-requests: write
@@ -66,15 +67,12 @@ jobs:
             --body "$COMMENT_BODY" \
             || echo "PR comment post failed — continuing"
 
-      # Rex dispatches to cc-remote-control-rex pod via Tailscale (rex-2, 100.80.205.34:8080).
-      # GitHub-hosted runners cannot reach Tailscale IPs without joining.
-      - name: Connect to Tailscale
-        if: steps.wait.outputs.skip != 'true'
-        uses: tailscale/github-action@v2
-        with:
-          oauth-client-id: ${{ secrets.TAILSCALE_OAUTH_CLIENT_ID }}
-          oauth-secret: ${{ secrets.TAILSCALE_OAUTH_SECRET }}
-          tags: tag:ci
+      # No Tailscale join step: the self-hosted runner is already a tailnet node.
+      # The step this replaces could never have worked. It pinned tailscale 1.42.0
+      # (the @v2 default), where an OAuth secret used as an authkey is gated behind
+      # TS_EXPERIMENT_OAUTH_AUTHKEY -- and the action passes that via `sudo -E`,
+      # which the runner image ignores. Every run died on "oauth authkeys are in
+      # experimental status". It has never once succeeded in this repository.
 
       - name: Dispatch Rex editorial review
         if: steps.wait.outputs.skip != 'true'
@@ -135,12 +133,23 @@ jobs:
 
           PAYLOAD=$(python3 -c "import json, sys, textwrap; task = textwrap.dedent(sys.argv[1]).strip(); print(json.dumps({'task': task, 'channel_id': 'content-review'}))" "$TASK")
 
-          # Rex Tailscale IP: rex-2 @ 100.80.205.34 (updated S-384 2026-09-17, was 100.89.151.13)
-          # If this IP changes: kubectl exec -n prometheus <rex-pod> -c tailscale -- tailscale ip -4
-          REX_IP="100.80.205.34"
+          # Rex on the tailnet. MagicDNS node name, stable across pod restarts.
+          # Verified 2026-12-18 against `tailscale status`: the node is "rex-2".
+          # A bare "rex" does NOT resolve (NXDOMAIN), which is what this used to use.
+          REX_IP="rex-2"
 
-          HEALTH=$(curl -sf --max-time 5 "http://${REX_IP}:8080/health" 2>/dev/null || echo '{}')
-          BUSY=$(echo "$HEALTH" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('busy', True))" 2>/dev/null || echo 'true')
+          # Fail CLOSED. Previously an unreachable Rex fell through to '{}', which
+          # made busy default to True, printed "Rex is busy" and exited 0 -- so this
+          # job reported SUCCESS in exactly the case where nothing was reviewed.
+          # Unreachable is now a failure. Busy is still a legitimate skip.
+          if ! HEALTH=$(curl -sf --max-time 5 "http://${REX_IP}:8080/health"); then
+            echo "::error::Rex unreachable at ${REX_IP}:8080 -- NO review was performed."
+            exit 1
+          fi
+          BUSY=$(echo "$HEALTH" | python3 -c "import json,sys; print(json.load(sys.stdin)['busy'])") || {
+            echo "::error::Rex health response malformed -- NO review was performed."
+            exit 1
+          }
 
           if [ "$BUSY" = "True" ] || [ "$BUSY" = "true" ]; then
             echo "Rex is busy — skipping automated review for PR #${PR_NUMBER}. Review manually."

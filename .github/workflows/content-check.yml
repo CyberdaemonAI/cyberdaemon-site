@@ -400,8 +400,8 @@ jobs:
       (startsWith(github.head_ref, 'content/') ||
        startsWith(github.head_ref, 'jen/'))
     needs: content-check
-    runs-on: ubuntu-latest
-    continue-on-error: true
+    # kronos (daemon-infra1) is already ON the tailnet, so no join step is needed.
+    runs-on: [self-hosted, infra1]
     permissions:
       contents: read
       pull-requests: write
@@ -419,13 +419,13 @@ jobs:
             --body "$BODY" \
             || echo "PR comment post failed -- continuing"
 
-      - name: Connect to Tailscale
-        uses: tailscale/github-action@v2
-        with:
-          authkey: ${{ secrets.TAILSCALE_AUTH_KEY }}
+      # No Tailscale join step: the self-hosted runner is already a tailnet node.
+      # TAILSCALE_AUTH_KEY expired 2026-12-16 (created 09-17, 90-day cap) without
+      # ever being used once, because content-check was failing so this job was
+      # always skipped. Its first real execution, 2026-12-18, died on
+      # "backend error: invalid key".
 
       - name: Dispatch Rex editorial review
-        continue-on-error: true
         run: |
           PR_NUMBER="${{ github.event.number }}"
           PR_URL="https://github.com/CyberdaemonAI/cyberdaemon-site/pull/${PR_NUMBER}"
@@ -435,11 +435,23 @@ jobs:
           TASK="You are Rex. Run an editorial pre-review of this cyberdaemon.ai content PR. Do NOT re-run CI hygiene checks -- CI already passed. PR: ${PR_URL} PR Number: ${PR_NUMBER} Title: ${PR_TITLE} Branch: ${BRANCH} Repo: CyberdaemonAI/cyberdaemon-site. Steps: 1. Clone the repo using the GITHUB_TOKEN env var: git clone https://\${GITHUB_TOKEN}@github.com/CyberdaemonAI/cyberdaemon-site.git /tmp/cyberdaemon-site && cd /tmp/cyberdaemon-site. 2. git fetch origin ${BRANCH} && git checkout ${BRANCH}. 3. Read the changed .mdx file vs master. 4. Read docs/STYLE-GUIDE.md. 5. Read exemplar articles. Review criteria: Voice (is this Taco?), Accuracy (unverified claims?), Counterarguments (steelmanned?). Watcher take: security/technical claims vs NIST SPs, RFCs, CVE database. Format: [CONTENT REVIEW] ${PR_TITLE}\nVoice: Pass|Flag\nAccuracy: Clean|list\nCounterarguments: Steelmanned|Strawmanned\nRec: Approve|Revise\nWatcher take: claim -> Accurate|Inaccurate. Post the review as a PR comment using node (at /usr/local/bin/node). Write a node.js script to /tmp/post-comment.js that uses the https module to POST to https://api.github.com/repos/CyberdaemonAI/cyberdaemon-site/issues/${PR_NUMBER}/comments with the review body (read from process.argv[1] or hardcode inline), using process.env.GITHUB_TOKEN as Bearer auth. Then run node /tmp/post-comment.js to post it. Exit non-zero if the HTTP status is not 201."
           PAYLOAD=$(python3 -c "import json, sys; print(json.dumps({'task': sys.argv[1], 'channel_id': 'content-review'}))" "$TASK")
 
-          # Rex Tailscale MagicDNS hostname (stable across pod restarts, current IP 100.103.38.78)
-          REX_IP="rex"
+          # Rex on the tailnet. MagicDNS node name, stable across pod restarts.
+          # Verified 2026-12-18 against `tailscale status`: the node is "rex-2".
+          # A bare "rex" does NOT resolve (NXDOMAIN), which is what this used to use.
+          REX_IP="rex-2"
 
-          HEALTH=$(curl -sf --max-time 5 "http://${REX_IP}:8080/health" 2>/dev/null || echo '{}')
-          BUSY=$(echo "$HEALTH" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('busy', True))" 2>/dev/null || echo 'true')
+          # Fail CLOSED. Previously an unreachable Rex fell through to '{}', which
+          # made busy default to True, printed "Rex is busy" and exited 0 -- so this
+          # job reported SUCCESS in exactly the case where nothing was reviewed.
+          # Unreachable is now a failure. Busy is still a legitimate skip.
+          if ! HEALTH=$(curl -sf --max-time 5 "http://${REX_IP}:8080/health"); then
+            echo "::error::Rex unreachable at ${REX_IP}:8080 -- NO review was performed."
+            exit 1
+          fi
+          BUSY=$(echo "$HEALTH" | python3 -c "import json,sys; print(json.load(sys.stdin)['busy'])") || {
+            echo "::error::Rex health response malformed -- NO review was performed."
+            exit 1
+          }
 
           if [ "$BUSY" = "True" ] || [ "$BUSY" = "true" ]; then
             echo "Rex is busy -- skipping for PR #${PR_NUMBER}"
