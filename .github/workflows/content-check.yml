@@ -400,8 +400,7 @@ jobs:
       (startsWith(github.head_ref, 'content/') ||
        startsWith(github.head_ref, 'jen/'))
     needs: content-check
-    # kronos (daemon-infra1) is already ON the tailnet, so no join step is needed.
-    runs-on: [self-hosted, infra1]
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       pull-requests: write
@@ -419,11 +418,26 @@ jobs:
             --body "$BODY" \
             || echo "PR comment post failed -- continuing"
 
-      # No Tailscale join step: the self-hosted runner is already a tailnet node.
-      # TAILSCALE_AUTH_KEY expired 2026-12-16 (created 09-17, 90-day cap) without
-      # ever being used once, because content-check was failing so this job was
-      # always skipped. Its first real execution, 2026-12-18, died on
-      # "backend error: invalid key".
+      # obsidian-vault 2026-12-28: back to a GitHub-hosted runner with Tailscale
+      # OAuth. The self-hosted route (PR #111) cannot work: the org runner group
+      # "Default" sets allows_public_repositories=false and this repo is PUBLIC, so
+      # a job requesting [self-hosted, infra1] queues forever with runner_name ""
+      # and no error anywhere, while the runner sits online and idle.
+      #
+      # The earlier @v2 OAuth attempt failed for a DIFFERENT reason than "OAuth is
+      # unsupported": it pinned tailscale 1.42.0, where an OAuth secret used as an
+      # authkey is gated behind TS_EXPERIMENT_OAUTH_AUTHKEY, which the action passes
+      # via `sudo -E` and the runner image drops. v3 + version: latest ships a
+      # tailscaled that no longer gates OAuth, which is the form proven working in
+      # content-prom-memory.yml (succeeded 2026-12-20 23:11Z, step conclusion
+      # success, after the static TAILSCALE_AUTH_KEY had expired).
+      - name: Connect to Tailscale
+        uses: tailscale/github-action@6cae46e2d796f265265cfcf628b72a32b4d7cade  # v3
+        with:
+          oauth-client-id: ${{ secrets.TAILSCALE_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TAILSCALE_OAUTH_SECRET }}
+          tags: tag:ci
+          version: latest
 
       - name: Dispatch Rex editorial review
         run: |
